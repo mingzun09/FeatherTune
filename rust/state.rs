@@ -11,8 +11,8 @@
 #![allow(static_mut_refs)]
 
 // ------------------------------------------------------------------ 常量 ----
-pub const APP_VER: &str = "v1.5.0";
-pub const APP_VC: i32 = 10100;
+pub const APP_VER: &str = "v1.5.1-rc1";
+pub const APP_VC: i32 = 10101;
 pub const MAX_FREQ: usize = 64;
 pub const MAX_POL: usize = 4;
 pub const MAX_RULES: usize = 64;
@@ -154,8 +154,8 @@ impl Default for Cfg {
             screen_off_saver: 1,
             thread_opt: 1,
             kill_boost: 1,
-            io_tune: 1,
-            gpu_tune: 1,
+            io_tune: 0,
+            gpu_tune: 0,
             launch_boost: 1,
             boost_ms: 4000,
             log_level: 1,
@@ -168,11 +168,11 @@ impl Default for Cfg {
             hm_coeff: "1152,1024".into(),
             hm_high: "56,60".into(),
             hm_heavy: "0,360,128".into(),
-            charge_ctrl: 1,
+            charge_ctrl: 0,
             charge_knee_soc: 67,
             charge_temp_wall: 50,
             charge_resume_temp: 45,
-            accel_ctrl: 1,
+            accel_ctrl: 0,
             accel_tbat: 0,
             accel_stop_temp: 45,
             accel_resume_temp: 42,

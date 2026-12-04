@@ -28,6 +28,7 @@ use std::io::{Read, Write};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use cfg::*;
 use charge::*;
@@ -37,6 +38,10 @@ use state::st;
 use util::*;
 
 static STOP: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn request_stop() {
+    STOP.store(true, Ordering::SeqCst);
+}
 
 extern "C" fn on_sig(_s: i32) {
     STOP.store(true, Ordering::SeqCst);
@@ -150,16 +155,19 @@ fn run_daemon() -> i32 {
     let mut cand_n = 0;
     let mut tick: i64 = 0;
     let mut last_fg = String::new();
-    let mut burst_until: i64 = 0;
     let mut last_batt: i64 = 100;
     let start_ts = now_s();
     let mut last_stat = String::new();
-    let interval_ms = 1000;
+    let interval = Duration::from_secs(1);
+    let mut next_tick = Instant::now() + interval;
+    let mut burst_until: Option<Instant> = None;
 
     while !STOP.load(Ordering::SeqCst) {
         let ufd = lsock.as_ref().map(|l| l.as_raw_fd());
         let hfd = hsock.as_ref().map(|l| l.as_raw_fd());
-        let (u_ready, h_ready) = net::wait_readable(ufd, hfd, interval_ms);
+        let remaining = next_tick.saturating_duration_since(Instant::now());
+        let timeout_ms = remaining.as_millis().min(i32::MAX as u128) as i32;
+        let (u_ready, h_ready) = net::wait_readable(ufd, hfd, timeout_ms);
         if u_ready {
             if let Some(l) = lsock.as_ref() {
                 if let Ok((s, _)) = l.accept() {
@@ -175,6 +183,27 @@ fn run_daemon() -> i32 {
             }
         }
         if STOP.load(Ordering::SeqCst) {
+            break;
+        }
+        // 网络请求只处理命令；它们不能替代定时场景 tick。
+        let tick_started = Instant::now();
+        if tick_started < next_tick {
+            continue;
+        }
+        next_tick += interval;
+        if next_tick <= tick_started {
+            next_tick = tick_started + interval; // 慢请求/慢 tick 后跳过错过的拍，不追赶空转
+        }
+
+        let moddir = std::env::var("FEATHER_MODDIR")
+            .unwrap_or_else(|_| "/data/adb/modules/feather_tune".to_string());
+        let stop_markers = [
+            format!("{}/disable", moddir),
+            format!("{}/remove", moddir),
+            format!("{}/stop", st().p.data),
+        ];
+        if stop_markers.iter().any(|p| exists(p)) {
+            logmsg("daemon: 检测到停止标记，开始还原并退出");
             break;
         }
 
@@ -228,7 +257,9 @@ fn run_daemon() -> i32 {
             ));
             last_fg = fg.clone();
             if st().c.launch_boost != 0 {
-                burst_until = now + (st().c.boost_ms / 1000) as i64;
+                burst_until = Some(
+                    Instant::now() + Duration::from_millis(st().c.boost_ms.max(0) as u64),
+                );
                 logmsg(&format!(
                     "app: 临时还原频率上限与调度参数 {}ms（{}%/{}%，期间不压 uclamp）",
                     st().c.boost_ms,
@@ -295,17 +326,31 @@ fn run_daemon() -> i32 {
             }
         }
 
-        if st().c.launch_boost != 0
+        let boost_eligible = st().c.launch_boost != 0
+            && !cur.is_empty()
+            && cur != "game"
+            && cur != "perf";
+        if let Some(until) = burst_until {
+            if Instant::now() >= until {
+                burst_until = None;
+                if boost_eligible {
+                    // 还原到当前 profile 上限，避免临时 100/92% 一直留在 sysfs。
+                    apply_profile(&cur);
+                    logv("app: launch boost 结束，已还原场景上限");
+                }
+            } else if boost_eligible {
+                set_cap(st().idx_perf, 100);
+                set_cap(st().idx_prime, 92);
+            }
+        }
+
+        if tick % 10 == 0
             && !cur.is_empty()
             && cur != "game"
             && cur != "perf"
-            && now < burst_until
+            && burst_until.is_none()
+            && st().cap_perf > 0
         {
-            set_cap(st().idx_perf, 100);
-            set_cap(st().idx_prime, 92);
-        }
-
-        if tick % 10 == 0 && !cur.is_empty() && cur != "game" && cur != "perf" && st().cap_perf > 0 {
             let nowcap = policy_cap_now(st().idx_perf);
             if nowcap > st().cap_perf * 105 / 100 {
                 apply_profile(&cur);
@@ -347,6 +392,15 @@ fn run_daemon() -> i32 {
     }
 
     restore_all();
+    state_write(
+        "stopped",
+        "",
+        false,
+        last_batt,
+        battery_temp(),
+        screen_on(),
+        now_s() - start_ts,
+    );
     let _ = fs::remove_file(&st().p.sock);
     let _ = fs::remove_file(&st().p.pid);
     let _ = &last_stat;
@@ -372,7 +426,7 @@ fn sock_client(cmd: &str) -> Option<String> {
 
 fn cli_daemonize() -> i32 {
     let pid = rdnum(&st().p.pid);
-    if pid_alive(pid) {
+    if daemon_pid_matches(pid) {
         println!("already running ({})", pid);
         return 0;
     }
@@ -404,34 +458,66 @@ fn cli_daemonize() -> i32 {
     }
 }
 
+fn daemon_pid_matches(pid: i64) -> bool {
+    if pid <= 0 || !pid_alive(pid) {
+        return false;
+    }
+    let proc = format!("/proc/{}", pid);
+    let comm = fs::read_to_string(format!("{}/comm", proc)).unwrap_or_default();
+    if comm.trim() != "featherd-daemon" {
+        return false;
+    }
+    let argv0 = match fs::read(format!("{}/cmdline", proc)) {
+        Ok(bytes) => String::from_utf8_lossy(bytes.split(|b| *b == 0).next().unwrap_or(&[])).to_string(),
+        Err(_) => return false,
+    };
+    let invoked = match fs::canonicalize(argv0) {
+        Ok(path) => path,
+        Err(_) => return false,
+    };
+    let own = match std::env::current_exe().and_then(fs::canonicalize) {
+        Ok(path) => path,
+        Err(_) => return false,
+    };
+    let running = match fs::read_link(format!("{}/exe", proc)) {
+        Ok(path) => path,
+        Err(_) => return false,
+    };
+    invoked == own && running == own
+}
+
+fn wait_daemon_exit(pid: i64) {
+    for _ in 0..40 {
+        if !daemon_pid_matches(pid) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 fn do_stop() {
     let pid = rdnum(&st().p.pid);
-    if pid > 0 {
+    let accepted = sock_client("stop")
+        .map(|out| out.starts_with("ok=stopping"))
+        .unwrap_or(false);
+    if accepted {
+        wait_daemon_exit(pid);
+    } else if daemon_pid_matches(pid) {
+        // Socket unavailable: signal only after /proc confirms this exact daemon binary.
         unsafe {
             kill(pid as CInt, SIGTERM);
         }
-        for _ in 0..20 {
-            if !pid_alive(pid) {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        unsafe {
-            kill(pid as CInt, SIGKILL);
-        }
+        wait_daemon_exit(pid);
     }
-    let _ = fs::remove_file(&st().p.pid);
-    detect_topology();
-    capture_syscaps();
-    hmbird_detect();
-    restore_all();
+    if !daemon_pid_matches(pid) && rdnum(&st().p.pid) == pid {
+        let _ = fs::remove_file(&st().p.pid);
+    }
 }
 
-fn do_restore() {
-    detect_topology();
-    capture_syscaps();
-    hmbird_detect();
-    restore_all();
+fn do_restore() -> bool {
+    sock_client("restore")
+        .map(|out| out.starts_with("ok=restored"))
+        .unwrap_or(false)
 }
 
 fn do_reset() {
@@ -468,9 +554,12 @@ fn cli_main() -> i32 {
             return cli_daemonize();
         }
         "restore" => {
-            do_restore();
-            println!("ok=restored");
-            return 0;
+            if do_restore() {
+                println!("ok=restored");
+                return 0;
+            }
+            println!("err=daemon_down");
+            return 1;
         }
         "reset" => {
             do_reset();

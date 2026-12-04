@@ -1,0 +1,339 @@
+#!/usr/bin/env python3
+"""Isolated Linux/WSL regression tests for the root HTTP/UNIX and WebUI bridges.
+
+Run: python3 tests/test_web_bridge.py
+Optional: FEATHER_TEST_BIN=/path/to/binary FEATHER_TEST_NODE=/path/to/node
+All generated binaries, fake nodes, configs and sockets live in a temporary directory.
+"""
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import socket
+import stat
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class WebBridgeTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if os.name != 'posix' or not hasattr(socket, 'AF_UNIX'):
+            raise unittest.SkipTest('Run daemon tests under Linux/WSL')
+        cls.temp = tempfile.TemporaryDirectory(prefix='feather-web-')
+        cls.addClassCleanup(cls.temp.cleanup)
+        cls.base = Path(cls.temp.name)
+        cls.data = cls.base / 'data'
+        cls.fake = cls.base / 'fake'
+        cls.data.mkdir()
+        subprocess.run(['sh', str(ROOT / 'tests/mkfake.sh'), str(cls.fake)], check=True,
+                       stdout=subprocess.DEVNULL)
+        for name in ('config.ini', 'games.conf', 'rules.conf'):
+            shutil.copyfile(ROOT / 'module/etc' / name, cls.data / name)
+        fakebin = cls.base / 'bin'
+        fakebin.mkdir()
+        for name in ('pm', 'dumpsys', 'getprop'):
+            script = fakebin / name
+            script.write_text('#!/bin/sh\nexit 0\n'.replace('\\n', '\n'))
+            script.chmod(0o755)
+        cls.binary = Path(os.environ.get('FEATHER_TEST_BIN', cls.base / 'feather'))
+        if not os.environ.get('FEATHER_TEST_BIN'):
+            rustc = shutil.which('rustc') or str(Path.home() / '.cargo/bin/rustc')
+            subprocess.run([rustc, '--edition', '2021', '-O', str(ROOT / 'rust/main.rs'),
+                            '-o', str(cls.binary)], check=True)
+        with socket.socket() as listener:
+            listener.bind(('127.0.0.1', 0))
+            cls.port = listener.getsockname()[1]
+        cls.env = dict(os.environ, FEATHER_DATA=str(cls.data),
+                       FEATHER_CPU_ROOT=str(cls.fake / 'sys/devices/system/cpu'),
+                       FEATHER_CGROUP_ROOT=str(cls.fake / 'sys/fs/cgroup'),
+                       FEATHER_CPUCTL_ROOT=str(cls.fake / 'sys/fs/cgroup'),
+                       FEATHER_SYS_ROOT=str(cls.fake / 'sys'),
+                       FEATHER_PROC_ROOT=str(cls.fake / 'proc'),
+                       FEATHER_HMBIRD_SYS=str(cls.fake / 'proc/sys/hmbird_II'),
+                       FEATHER_WEBROOT=str(ROOT / 'module/webroot'),
+                       FEATHER_HTTP_PORT=str(cls.port),
+                       PATH=str(fakebin) + ':' + os.environ.get('PATH', ''))
+        cls.process = None
+        cls.addClassCleanup(cls.stop_daemon)
+        cls.start_daemon()
+        cls.token = (cls.data / 'webui.token').read_text().strip()
+
+    @classmethod
+    def start_daemon(cls):
+        cls.process = subprocess.Popen([str(cls.binary), 'run'], env=cls.env,
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            if cls.process.poll() is not None:
+                raise AssertionError('daemon exited during startup')
+            try:
+                if cls.request('/version')[0] == 200:
+                    return
+            except (OSError, http.client.HTTPException):
+                pass
+            time.sleep(0.05)
+        raise AssertionError('daemon did not listen')
+
+    @classmethod
+    def stop_daemon(cls):
+        if cls.process and cls.process.poll() is None:
+            cls.process.terminate()
+            try:
+                cls.process.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                cls.process.kill()
+                cls.process.wait(timeout=3)
+
+    @classmethod
+    def request(cls, path, headers=None, method='GET'):
+        conn = http.client.HTTPConnection('127.0.0.1', cls.port, timeout=8)
+        try:
+            conn.request(method, path, headers=headers or {})
+            response = conn.getresponse()
+            return response.status, dict(response.getheaders()), response.read().decode(errors='replace')
+        finally:
+            conn.close()
+
+    @classmethod
+    def raw_request(cls, request):
+        with socket.create_connection(('127.0.0.1', cls.port), timeout=6) as conn:
+            conn.sendall(request)
+            chunks = []
+            while True:
+                data = conn.recv(65536)
+                if not data:
+                    return b''.join(chunks)
+                chunks.append(data)
+
+    def test_01_token_and_socket_are_private(self):
+        self.assertRegex(self.token, r'^[0-9a-f]{64}$')
+        for name in ('webui.token', 'control.sock'):
+            self.assertEqual(stat.S_IMODE((self.data / name).stat().st_mode), 0o600, name)
+        with socket.socket(socket.AF_UNIX) as conn:
+            conn.settimeout(5)
+            conn.connect(str(self.data / 'control.sock'))
+            conn.sendall(b'version\n')
+            self.assertIn(b'v', conn.recv(1024))
+
+    def test_02_readonly_and_static_remain_compatible(self):
+        for path in ('/version', '/status', '/', '/app.js', '/style.css', '/rules', '/games'):
+            status, headers, body = self.request(path)
+            self.assertEqual(status, 200, path)
+            self.assertNotEqual(headers.get('Access-Control-Allow-Origin'), '*')
+            self.assertNotIn(self.token, body)
+        for path in ('/token', '/webui.token', '/data/adb/feather/webui.token'):
+            status, _, body = self.request(path)
+            self.assertNotEqual(status, 200)
+            self.assertNotIn(self.token, body)
+
+    def test_03_all_mutations_and_cache_routes_require_token(self):
+        original = (self.data / 'config.ini').read_bytes()
+        paths = ('/set?k=intensity&v=71', '/mode?m=battery', '/apply', '/restore',
+                 '/games/add?p=com.test.denied', '/games/del?p=com.test.denied',
+                 '/app?op=set&p=com.test.denied&m=daily', '/app?op=del&p=com.test.denied',
+                 '/apps', '/labels', '/icon?p=com.test.denied',
+                 '/icon?p=com.test.denied&r=force', '/charge?probe=1', '/doctor')
+        for path in paths:
+            for headers in ({}, {'X-Feather-Token': '0' * 64}):
+                status, _, body = self.request(path, headers)
+                self.assertEqual(status, 403, path)
+                self.assertIn('err=unauthorized', body)
+        self.assertEqual((self.data / 'config.ini').read_bytes(), original)
+        self.assertFalse((self.data / 'icons/com.test.denied').exists())
+        self.assertEqual(self.request('/mode?m=battery&token=' + self.token)[0], 403)
+
+    def test_04_authenticated_mutations_work(self):
+        headers = {'X-Feather-Token': self.token}
+        status, _, body = self.request('/set?k=intensity&v=71', headers)
+        self.assertEqual(status, 200)
+        self.assertNotIn('err=', body)
+        self.assertRegex((self.data / 'config.ini').read_text(), r'(?m)^intensity=71$')
+        for path in ('/mode?m=battery', '/apply', '/games/add?p=com.test.allowed',
+                     '/games/del?p=com.test.allowed', '/apps', '/labels', '/restore', '/doctor'):
+            status, _, body = self.request(path, headers)
+            self.assertEqual(status, 200, (path, body))
+            self.assertNotIn('err=', body, path)
+        # Authorized cache misses reach icon_get, but never return the token.
+        status, _, body = self.request('/icon?p=com.test.noicon', headers)
+        self.assertEqual(status, 200)
+        self.assertIn('err=no_icon', body)
+
+    def test_05_host_and_origin_validation(self):
+        for host in ('localhost', '127.0.0.1', '[::1]', 'localhost:' + str(self.port)):
+            self.assertEqual(self.request('/version', {'Host': host})[0], 200, host)
+        for host in ('evil.example', 'localhost.evil', '127.0.0.1.evil', 'user@127.0.0.1',
+                     '127.0.0.1:', 'localhost:0', 'localhost:65536', '[::1]:no'):
+            self.assertEqual(self.request('/version', {'Host': host})[0], 403, host)
+        self.assertEqual(self.request('/version', {'Origin': 'https://evil.example'})[0], 403)
+        for extra in ('Host: localhost\r\nHost: localhost',
+                      'Host: localhost\r\nX-Feather-Token: a\r\nX-Feather-Token: b'):
+            result = self.raw_request(('GET /version HTTP/1.1\r\n' + extra + '\r\n\r\n').encode())
+            self.assertIn(b'400 Bad Request', result)
+
+    def test_06_preflight_allows_auth_header_without_executing(self):
+        for origin in ('null', 'http://127.0.0.1:9999', 'https://mui.kernelsu.org'):
+            status, headers, body = self.request('/mode?m=game', {
+                'Origin': origin, 'Access-Control-Request-Method': 'GET',
+                'Access-Control-Request-Headers': 'x-feather-token'}, 'OPTIONS')
+            self.assertEqual(status, 204)
+            self.assertEqual(body, '')
+            self.assertEqual(headers.get('Access-Control-Allow-Origin'), origin)
+            self.assertIn('X-Feather-Token', headers.get('Access-Control-Allow-Headers', ''))
+        self.assertEqual(self.request('/apply', {'Origin': 'null',
+            'Access-Control-Request-Method': 'DELETE'}, 'OPTIONS')[0], 403)
+
+    def test_07_bounded_headers_and_fragmented_requests(self):
+        result = self.raw_request(b'GET /version HTTP/1.1\r\nHost: localhost\r\nX-Pad: ' + b'a' * 8300 + b'\r\n\r\n')
+        self.assertIn(b'431 Request Header Fields Too Large', result)
+        with socket.create_connection(('127.0.0.1', self.port), timeout=6) as conn:
+            conn.sendall(b'GET /version HTTP/1.1\r\nHo')
+            time.sleep(0.03)
+            conn.sendall(b'st: localhost\r\n\r\n')
+            self.assertIn(b'200 OK', conn.recv(2048))
+        self.assertIn(b'400 Bad Request', self.raw_request(
+            b'POST /apply HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\n'))
+        self.assertEqual(self.request('/apply', {'X-Feather-Token': self.token}, 'DELETE')[0], 405)
+
+    def test_08_slow_clients_have_absolute_deadlines(self):
+        start = time.monotonic()
+        with socket.create_connection(('127.0.0.1', self.port), timeout=6) as conn:
+            conn.sendall(b'GET /version HTTP/1.1\r\n')
+            def trickle():
+                for _ in range(15):
+                    time.sleep(0.18)
+                    try:
+                        conn.sendall(b'X')
+                    except OSError:
+                        return
+            sender = threading.Thread(target=trickle)
+            sender.start()
+            self.assertIn(b'408 Request Timeout', conn.recv(4096))
+            elapsed = time.monotonic() - start
+            sender.join(timeout=3)
+        self.assertLess(elapsed, 3.5)
+        start = time.monotonic()
+        with socket.socket(socket.AF_UNIX) as conn:
+            conn.settimeout(6)
+            conn.connect(str(self.data / 'control.sock'))
+            self.assertEqual(conn.recv(1), b'')
+        self.assertLess(time.monotonic() - start, 3.5)
+        self.assertEqual(self.request('/version')[0], 200)
+
+    def test_09_token_reused_and_permissions_repaired(self):
+        self.stop_daemon()
+        (self.data / 'webui.token').chmod(0o666)
+        self.start_daemon()
+        self.assertEqual((self.data / 'webui.token').read_text().strip(), self.token)
+        self.assertEqual(stat.S_IMODE((self.data / 'webui.token').stat().st_mode), 0o600)
+
+
+JS_TEST = r'''
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const source = SOURCE;
+function make(hash = '', store = new Map()) {
+  const timers = new Map(), messages = [], requests = [], nodes = new Map();
+  let serial = 0;
+  function node(key) {
+    if (nodes.has(key)) return nodes.get(key);
+    const n = { value: '50', checked: true, hidden: true, dataset: {}, listeners: {},
+      classList: { add(){}, remove(){}, toggle(){} }, style: { setProperty(){} },
+      addEventListener(type, fn){this.listeners[type] = fn;},
+      querySelectorAll(){return [];}, querySelector(){return node(key + '/child');},
+      setAttribute(){}, getAttribute(){return null;}, scrollIntoView(){}, textContent: '' };
+    nodes.set(key, n); return n;
+  }
+  const modeButton = node('modeButton'); modeButton.dataset.mode = 'game';
+  const document = { querySelector: node, querySelectorAll(s){return s === '#modeSeg button' ? [modeButton] : [];},
+    getElementById: node, documentElement: node('html'), body: {appendChild(){}},
+    createElement(){return node('new');} };
+  const location = { hash, search: '', protocol: 'http:', href: 'http://127.0.0.1:7891/' + hash };
+  const context = { document, location, URLSearchParams, URL, AbortController, Date, console,
+    history: {state: null, replaceState(state, title, url){location.href=url; location.hash=url.includes('#') ? '#' + url.split('#')[1] : ''; }},
+    sessionStorage: {getItem(k){return store.get(k);},setItem(k,v){store.set(k,v);},removeItem(k){store.delete(k);}},
+    setTimeout(fn){const id=++serial;timers.set(id,fn);return id;},clearTimeout(id){timers.delete(id);},
+    fetch: async (url, options)=>{requests.push({url,options});return {ok:true,text:async()=> 'ok=done\n'};},
+    messages, window: {} };
+  vm.createContext(context);
+  vm.runInContext(source.slice(0, source.indexOf('(async function boot()')), context);
+  vm.runInContext("toast=(message)=>messages.push(message); refresh=async()=>{};",context);
+  return {context, timers, messages, requests, nodes, modeButton, store,
+    run: code=>vm.runInContext(code,context)};
+}
+(async()=>{
+  const token='a'.repeat(64);
+  const a=make('#token='+token+'&tab=apps');
+  assert.equal(a.run('WEB_TOKEN'),token);
+  assert.equal(a.context.location.hash,'#tab=apps');
+  assert(!a.context.location.href.includes(token));
+  assert.equal(a.store.get('ft-webui-token'),token);
+  assert.equal(make('',a.store).run('WEB_TOKEN'),token);
+  assert.equal(make('#token=invalid',a.store).run('WEB_TOKEN'),'');
+  assert(!a.store.has('ft-webui-token'));
+  await a.run("httpGetOn('', '/set?k=intensity&v=70')");
+  assert.equal(a.requests[0].options.headers['X-Feather-Token'],token);
+  assert(!a.requests[0].url.includes(token));
+  assert.equal(a.timers.size,0);
+  const b=make(); b.run("TRANSPORT='http'");
+  assert.equal(await b.run("mutate('mode game')"),false);
+  assert.equal(b.requests.length,0);
+  assert(b.messages.some(m=>m.includes('令牌')));
+  b.messages.length=0;
+  await b.modeButton.listeners.click();
+  assert(b.messages.some(m=>m.includes('令牌')));
+  assert(!b.messages.some(m=>m.startsWith('场景：')));
+  b.messages.length=0;
+  await b.nodes.get('#appRefresh').listeners.click();
+  assert(b.messages.some(m=>m.includes('令牌')));
+  assert(!b.messages.includes('已刷新'));
+  let command, calls=0;
+  a.context.window.ksu={exec(cmd,options,callback){
+    calls++; command=cmd; assert.equal(options,'{}'); assert.equal(typeof callback,'string');
+    assert.equal(typeof a.context.window[callback],'function');
+    a.context.window[callback](0,'ok=bridge\n','');
+  }};
+  assert.equal(await a.run("execApi(\"app set com.a';touch bad custom 70 70 0 1\")"),'ok=bridge\n');
+  assert.equal(calls,1); assert(command.includes("'\"'\"'"));
+  assert.equal(Object.keys(a.context.window).filter(k=>k.startsWith('__feather_exec_')).length,0);
+  assert.equal(a.timers.size,0);
+  a.context.window.ksu.exec=()=>{throw new Error('native unavailable');};
+  assert.equal(await a.run("execApi('version')"),null);
+  assert.equal(a.timers.size,0);
+  a.context.window.ksu.exec=(cmd,options,cb)=>a.context.window[cb](1,'','denied');
+  assert.match(await a.run("execApi('version')"),/^err=exec_failed/);
+  a.context.window.ksu.exec=()=>{calls++;};
+  const before=calls;
+  const pending=a.run("execApi('mode game')");
+  const callbacks=Object.keys(a.context.window).filter(k=>k.startsWith('__feather_exec_'));
+  assert.equal(callbacks.length,1);
+  [...a.timers.values()][0]();
+  assert.equal(await pending,null);
+  assert.equal(calls,before+1); // No retry of a command that may already have executed.
+  assert(!Object.hasOwn(a.context.window,callbacks[0]));
+  assert.equal(a.timers.size,0);
+  console.log('PASS WebUI fragment/session token, authenticated fetch, no false success, string callbacks, errors/timeouts/cleanup and shell quoting');
+})().catch(e=>{console.error(e);process.exitCode=1;});
+'''
+
+
+class WebUiBridgeTests(unittest.TestCase):
+    def test_native_callback_token_and_failure_paths(self):
+        node = os.environ.get('FEATHER_TEST_NODE') or shutil.which('node') or shutil.which('node.exe')
+        if not node:
+            self.skipTest('Set FEATHER_TEST_NODE to Node.js (Windows node.exe also works from WSL)')
+        script = JS_TEST.replace('SOURCE', json.dumps((ROOT / 'module/webroot/app.js').read_text()))
+        result = subprocess.run([node, '-'], input=script, capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        print(result.stdout.strip())
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)

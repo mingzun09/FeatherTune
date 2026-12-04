@@ -1,5 +1,7 @@
 # 构建产物与发布包
 dist/
+target/
+module/etc/build-info.json
 
 # 下载/抓取的上游源码与数据集（体积大、且属于上游，只保留分析结论在 docs/）
 research/

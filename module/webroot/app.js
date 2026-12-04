@@ -44,43 +44,79 @@ let TRANSPORT = '';        // 'exec' | 'http' | 'demo'
 let probing = false;
 
 /* ------------------------------------------------------------------ 通道 1 */
-function ksuExecOnce(cmd, variant) {
+let execCallbackCounter = 0;
+function shellQuote(value) {
+  return "'" + String(value).replace(/'/g, "'\"'\"'") + "'";
+}
+function ctlCommand(cmd) {
+  return ['sh', CTL, ...String(cmd).trim().split(/\s+/)].map(shellQuote).join(' ');
+}
+function ksuExecOnce(command, variant = 3) {
   return new Promise((resolve) => {
+    if (!window.ksu || typeof window.ksu.exec !== 'function') return resolve(null);
     let done = false;
-    const t = setTimeout(() => { if (!done) { done = true; resolve(null); } }, 2500);
-    const cb = (errno, stdout /*, stderr */) => {
+    const name = '__feather_exec_' + Date.now() + '_' + execCallbackCounter++;
+    const finish = (result) => {
       if (done) return;
       done = true;
-      clearTimeout(t);
-      resolve(typeof stdout === 'string' ? stdout : '');
+      clearTimeout(timer);
+      delete window[name];
+      resolve(result);
     };
+    const timer = setTimeout(() => finish(null), 8000);
+    // Native KernelSU accepts the global callback NAME, not a function object.
+    window[name] = (errno, stdout, stderr) => finish(Number(errno) === 0
+      ? (typeof stdout === 'string' ? stdout : '')
+      : 'err=exec_failed\n' + (stderr || 'shell exit ' + errno));
     try {
-      if (!window.ksu || typeof window.ksu.exec !== 'function') { clearTimeout(t); return resolve(null); }
-      if (variant === 3) window.ksu.exec(`sh ${CTL} ${cmd}`, '{}', cb);
-      else window.ksu.exec(`sh ${CTL} ${cmd}`, cb);
-    } catch (e) {
-      if (!done) { done = true; clearTimeout(t); resolve(null); }
-    }
+      if (variant === 2) window.ksu.exec(command, name);
+      else window.ksu.exec(command, '{}', name);
+    } catch (e) { finish(null); }
   });
 }
 
 async function execApi(cmd) {
-  if (!window.ksu || typeof window.ksu.exec !== 'function') return null;
-  let out = await ksuExecOnce(cmd, 3);
-  if (out === null) out = await ksuExecOnce(cmd, 2);
-  return out;
+  // Never retry a timed-out command: a mutation may already have taken effect.
+  return ksuExecOnce(ctlCommand(cmd));
 }
 
 /* ------------------------------------------------------------------ 通道 2 */
-async function httpGetOn(base, path, ms = 1600) {
+// action.sh supplies #token=<64 hex>; fragments are never sent to the HTTP server.
+const TOKEN_STORAGE = 'ft-webui-token';
+const WEB_TOKEN = (() => {
+  const fragment = new URLSearchParams(location.hash.slice(1));
+  let token = '';
+  const supplied = fragment.has('token');
+  if (supplied) {
+    token = fragment.get('token') || '';
+    fragment.delete('token');
+    const rest = fragment.toString();
+    try { history.replaceState(history.state, '', location.href.split('#')[0] + (rest ? '#' + rest : '')); } catch (e) {}
+  } else {
+    try { token = sessionStorage.getItem(TOKEN_STORAGE) || ''; } catch (e) {}
+  }
+  if (!/^[a-f0-9]{64}$/i.test(token)) token = '';
   try {
-    const ac = new AbortController();
-    const timer = setTimeout(() => ac.abort(), ms);
-    const r = await fetch(base + path, { signal: ac.signal, cache: 'no-store' });
-    clearTimeout(timer);
-    if (!r.ok) return null;
-    return await r.text();
+    if (token) sessionStorage.setItem(TOKEN_STORAGE, token);
+    else if (supplied) sessionStorage.removeItem(TOKEN_STORAGE);
+  } catch (e) {}
+  return token;
+})();
+function httpNeedsToken(path) {
+  return !['/', '/index.html', '/style.css', '/app.js', '/favicon.ico', '/status', '/version',
+    '/games', '/rules', '/log'].includes(path.split('?')[0]);
+}
+async function httpGetOn(base, path, ms = 1600) {
+  if (httpNeedsToken(path) && !WEB_TOKEN) return 'err=missing_token\n';
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), ms);
+  try {
+    const headers = WEB_TOKEN ? { 'X-Feather-Token': WEB_TOKEN } : {};
+    const r = await fetch(base + path, { signal: ac.signal, cache: 'no-store', headers });
+    const text = await r.text();
+    return r.ok ? text : (/^err=/m.test(text) ? text : 'err=http_' + r.status + '\n');
   } catch (e) { return null; }
+  finally { clearTimeout(timer); }
 }
 
 async function httpGet(path, ms = 1600) {
@@ -124,6 +160,24 @@ async function api(cmd) {
     return httpGet(m, slow ? 8000 : 1600);
   }
   return null;
+}
+
+function operationFailed(result) {
+  const reason = /err=(missing_token|unauthorized)/.test(result || '')
+    ? '缺少或无效的 WebUI 令牌，请从模块操作按钮重新打开授权入口。'
+    : '操作失败：' + ((result || '命令通道不可用').trim());
+  toast(reason);
+  const output = document.querySelector('#output');
+  if (output) {
+    document.querySelector('#outputBox').hidden = false;
+    output.textContent = reason;
+  }
+  return false;
+}
+async function mutate(cmd) {
+  const result = await api(cmd);
+  if (result === null || !result || /^err=/m.test(result)) return operationFailed(result);
+  return true;
 }
 
 let probePromise = null;
@@ -411,12 +465,8 @@ $$('.switch input').forEach((el) => {
   el.addEventListener('change', async () => {
     const key = el.dataset.key;
     const val = el.checked ? '1' : '0';
+    if (!await mutate(`set ${key} ${val}`)) { el.checked = !el.checked; return; }
     toast(el.checked ? '已开启' : '已关闭');
-    const r = await api(`set ${key} ${val}`);
-    if (r === null || /^err=/m.test(r || '')) {
-      el.checked = !el.checked;
-      toast('设置失败');
-    }
     setTimeout(refresh, 600);
   });
 });
@@ -427,8 +477,7 @@ $$('#gameModeSeg button').forEach((b) => {
     $$('#gameModeSeg button').forEach((x) => x.classList.remove('on'));
     b.classList.add('on');
     const gm = b.dataset.gm;
-    const r = await api(`set game_mode ${gm}`);
-    if (r === null || /^err=/m.test(r || '')) { toast('设置失败'); return; }
+    if (!await mutate(`set game_mode ${gm}`)) { await refresh(); return; }
     toast(gm === 'official' ? '已交给系统' : gm === 'light' ? '轻量模式' : '激进模式');
     setTimeout(refresh, 500);
   });
@@ -440,7 +489,7 @@ $$('#modeSeg button').forEach((b) => {
     $$('#modeSeg button').forEach((x) => x.classList.remove('on'));
     b.classList.add('on');
     const m = b.dataset.mode;
-    await api(`mode ${m}`);
+    if (!await mutate(`mode ${m}`)) { await refresh(); return; }
     toast('场景：' + (PROFILE_CN[m] || m));
     setTimeout(refresh, 500);
   });
@@ -454,7 +503,7 @@ intEl.addEventListener('input', () => {
   renderSceneTable(parseInt(intEl.value, 10), state.profile || 'daily');
 });
 intEl.addEventListener('change', async () => {
-  await api(`set intensity ${intEl.value}`);
+  if (!await mutate(`set intensity ${intEl.value}`)) { await refresh(); return; }
   toast('省电强度 ' + intEl.value);
   setTimeout(refresh, 500);
 });
@@ -507,7 +556,7 @@ function renderRules(text) {
 
 async function readRules() {
   if (TRANSPORT === 'exec') {
-    const r = await execApi(`cat /data/adb/modules/${MODID}/etc/rules.conf`).catch(() => null);
+    const r = await ksuExecOnce('cat ' + shellQuote(`/data/adb/modules/${MODID}/etc/rules.conf`));
     return r || '';
   }
   const r = await httpGet('/rules');
@@ -588,12 +637,34 @@ function iconSrc(pkg) {
 // 一张图可能有两级来源：ksu://icon 失败 → daemon；再失败 → 首字母
 function bindIconFallback(box) {
   box.querySelectorAll('img.ico').forEach((img) => {
-    img.addEventListener('error', () => {
-      const fb = img.getAttribute('data-fb');
-      if (fb) { img.removeAttribute('data-fb'); img.src = fb; return; }
+    const hide = () => {
       img.style.display = 'none';
       if (img.parentNode) img.parentNode.classList.add('ph');
+    };
+    const loadDaemon = async () => {
+      const url = img.getAttribute('data-fb');
+      img.removeAttribute('data-fb');
+      if (!url || !WEB_TOKEN) { hide(); return; }
+      const ac = new AbortController();
+      const timer = setTimeout(() => ac.abort(), 8000);
+      try {
+        const response = await fetch(url, { headers: { 'X-Feather-Token': WEB_TOKEN }, signal: ac.signal });
+        if (!response.ok || !(response.headers.get('Content-Type') || '').startsWith('image/')) { hide(); return; }
+        const blob = await response.blob();
+        if (!img.isConnected) return;
+        const objectUrl = URL.createObjectURL(blob);
+        const release = () => URL.revokeObjectURL(objectUrl);
+        img.addEventListener('load', release, { once: true });
+        img.addEventListener('error', release, { once: true });
+        img.src = objectUrl;
+      } catch (e) { hide(); }
+      finally { clearTimeout(timer); }
+    };
+    img.addEventListener('error', () => {
+      if (img.hasAttribute('data-fb')) loadDaemon();
+      else hide();
     });
+    if (!img.hasAttribute('src')) loadDaemon();
   });
 }
 
@@ -605,7 +676,7 @@ async function loadLabels() {
   }
   const r = await api('labels');
   labelsMap = {};
-  (r || '').split('\n').forEach((line) => {
+  (r && !/^err=/m.test(r) ? r : '').split('\n').forEach((line) => {
     const i = line.indexOf('=');
     if (i > 0) labelsMap[line.slice(0, i)] = line.slice(i + 1);
   });
@@ -626,6 +697,7 @@ async function loadApps() {
     // daemon 给出的应用列表带策略（mode/game）与 labels.conf 的名字；
     // 管理器原生 API 给出权威的包名集合与系统 appLabel。两边合并。
     const [r, npkgs] = await Promise.all([api('apps'), Promise.resolve(nativeList('user'))]);
+    if (r === null || /^err=/m.test(r)) return operationFailed(r);
     const parsed = (r || '').split('\n').map((x) => x.trim()).filter(Boolean).map((line) => {
       const [pkg, mode, game, label] = line.split('|');
       return {
@@ -661,6 +733,7 @@ async function loadApps() {
   }
   renderRules(await readRules());
   renderApps();
+  return true;
 }
 
 function renderApps() {
@@ -685,12 +758,13 @@ function renderApps() {
     const initial = (a.label || a.pkg.replace(/^com\.|^cn\.|^net\./, '')).charAt(0).toUpperCase();
     const src = iconSrc(a.pkg);
     // ksu://icon 拿不到（系统应用不在管理器列表里）时，再退到 daemon 抠图
-    const fb = src.startsWith('ksu://') ? ` data-fb="${daemonIcon(a.pkg)}"` : '';
+    const imageSource = src.startsWith('ksu://')
+      ? `src="${src}" data-fb="${daemonIcon(a.pkg)}"` : `data-fb="${src}"`;
     return `
     <button class="row btn-row" data-pkg="${a.pkg}">
       <span class="ico-wrap"><img class="ico" loading="lazy" decoding="async"
         width="38" height="38" alt=""
-        src="${src}"${fb}><i class="ph-l">${initial}</i></span>
+        ${imageSource}><i class="ph-l">${initial}</i></span>
       <div class="row-main">
         <span class="row-title">${title}</span>
         <span class="row-sub">${a.pkg} · ${modeText}</span>
@@ -722,9 +796,8 @@ function setSheetMode(mode) {
 }
 
 async function saveApp(pkg, mode, perf, prime, floor, threads) {
-  if (TRANSPORT === 'demo') return;
-  if (mode === 'follow') await api(`app del ${pkg}`);
-  else await api(`app set ${pkg} ${mode} ${perf} ${prime} ${floor} ${threads ? 1 : 0}`);
+  if (mode === 'follow') return mutate(`app del ${pkg}`);
+  return mutate(`app set ${pkg} ${mode} ${perf} ${prime} ${floor} ${threads ? 1 : 0}`);
 }
 
 $('#appSearch').addEventListener('input', renderApps);
@@ -737,9 +810,9 @@ $('#appFilter').addEventListener('click', (e) => {
 });
 $('#appRefresh').addEventListener('click', async () => {
   $('#appRefresh').textContent = '刷新中';
-  await loadApps();
+  const loaded = await loadApps();
   $('#appRefresh').textContent = '刷新';
-  toast('已刷新');
+  if (loaded) toast('已刷新');
 });
 
 $('#sheetMode').addEventListener('click', (e) => {
@@ -756,8 +829,8 @@ $('#sheetMode').addEventListener('click', (e) => {
 
 $('#sheetClose').addEventListener('click', async () => {
   const mode = $('#sheetMode').dataset.cur || 'follow';
-  await saveApp(sheetPkg, mode,
-    +$('#sPerf').value, +$('#sPrime').value, +$('#sFloor').value, $('#sThreads').checked);
+  if (!await saveApp(sheetPkg, mode,
+    +$('#sPerf').value, +$('#sPrime').value, +$('#sFloor').value, $('#sThreads').checked)) return;
   const rec = appListCache.find((a) => a.pkg === sheetPkg);
   if (rec) rec.mode = mode;
   $('#appSheet').classList.add('hidden');
@@ -766,7 +839,7 @@ $('#sheetClose').addEventListener('click', async () => {
 });
 
 $('#sheetReset').addEventListener('click', async () => {
-  await saveApp(sheetPkg, 'follow', 100, 100, 0, 1);
+  if (!await saveApp(sheetPkg, 'follow', 100, 100, 0, 1)) return;
   const rec = appListCache.find((a) => a.pkg === sheetPkg);
   if (rec) rec.mode = 'follow';
   $('#appSheet').classList.add('hidden');
@@ -800,13 +873,13 @@ $('#btnLog').addEventListener('click', async () => {
 
 $('#btnRestart').addEventListener('click', async () => {
   if (TRANSPORT === 'http') { toast('端口模式下不支持重启，请用命令行'); return; }
-  await api('restart');
+  if (!await mutate('restart')) return;
   toast('守护进程已重启');
   setTimeout(refresh, 1500);
 });
 
 $('#btnRestore').addEventListener('click', async () => {
-  await api('restore');
+  if (!await mutate('restore')) return;
   toast('已还原频率与参数');
   setTimeout(refresh, 800);
 });
@@ -828,10 +901,12 @@ $('#btnRetry')?.addEventListener('click', async () => {
   const qs = new URLSearchParams(location.search);
   if (qs.get('theme')) applyTheme(qs.get('theme'));
 
+  await probe();
   await loadLabels();
   await refresh();
 
-  const tab = location.hash.replace('#', '') || qs.get('tab');
+  const hash = location.hash.slice(1);
+  const tab = new URLSearchParams(hash).get('tab') || (hash.includes('=') ? '' : hash) || qs.get('tab');
   if (tab) showTab(tab);
 
   if (!DEMO) setInterval(() => { if (TRANSPORT) refresh(); }, 3000);

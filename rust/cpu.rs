@@ -9,6 +9,33 @@ use crate::cfg::*;
 use crate::state::{st, HmSave, Policy, MAX_FREQ, MAX_POL, MAX_SEEN};
 use crate::util::*;
 
+static mut UCLAMP_SAVE: Option<Vec<HmSave>> = None;
+static mut CAP_LAST_WRITTEN: [i64; MAX_POL] = [0; MAX_POL];
+
+fn uclamp_save_once(path: &str) -> Option<String> {
+    unsafe {
+        if UCLAMP_SAVE.is_none() {
+            UCLAMP_SAVE = Some(Vec::new());
+        }
+        if let Some(saved) = UCLAMP_SAVE
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|saved| saved.node == path)
+        {
+            return Some(saved.val.clone());
+        }
+    }
+    let value = rdline(path)?;
+    unsafe {
+        UCLAMP_SAVE.as_mut().unwrap().push(HmSave {
+            node: path.to_string(),
+            val: value.clone(),
+        });
+    }
+    Some(value)
+}
+
 // ---------------------------------------------------------------- 拓扑 ----
 pub fn detect_topology() {
     let dir = format!("{}/cpufreq", st().p.cpu);
@@ -162,6 +189,9 @@ pub fn set_cap(idx: isize, pct: i32) -> i64 {
         return 0;
     }
     let i = idx as usize;
+    if i >= st().pol.len() || i >= MAX_POL {
+        return 0;
+    }
     let mut pct = pct;
     if pct > 100 {
         pct = 100;
@@ -175,11 +205,56 @@ pub fn set_cap(idx: isize, pct: i32) -> i64 {
         t = st().base_max[i]; // 绝不抬到基线之上
     }
     let f = freq_le(i, t);
+    let current = policy_cap_now(idx);
+    let last = unsafe { CAP_LAST_WRITTEN[i] };
+    if current > 0 && current < f && current != last {
+        unsafe { CAP_LAST_WRITTEN[i] = 0; }
+        return current; // 保留模块接管前或外部刚下调的更低上限
+    }
     let path = format!("{}/scaling_max_freq", st().pol[i].path);
     if wrl(&path, f) {
-        f
+        let applied = policy_cap_now(idx);
+        let applied = if applied > 0 { applied } else { f };
+        unsafe { CAP_LAST_WRITTEN[i] = applied; }
+        applied
     } else {
+        unsafe { CAP_LAST_WRITTEN[i] = 0; }
         0
+    }
+}
+
+/// Release only a cap still owned by this module; retain intervening vendor changes.
+pub fn release_cap(idx: isize) -> i64 {
+    if idx < 0 {
+        return 0;
+    }
+    let i = idx as usize;
+    if i >= st().pol.len() || i >= MAX_POL {
+        return 0;
+    }
+    let current = policy_cap_now(idx);
+    if current <= 0 {
+        return 0;
+    }
+    let last = unsafe { CAP_LAST_WRITTEN[i] };
+    if last <= 0 {
+        return current;
+    }
+    if current != last {
+        unsafe { CAP_LAST_WRITTEN[i] = 0; }
+        return current;
+    }
+    let baseline = if st().base_ok && st().base_max[i] > 0 {
+        st().base_max[i]
+    } else {
+        st().pol[i].max
+    };
+    let path = format!("{}/scaling_max_freq", st().pol[i].path);
+    if wrl(&path, baseline) {
+        unsafe { CAP_LAST_WRITTEN[i] = 0; }
+        baseline
+    } else {
+        current
     }
 }
 
@@ -288,41 +363,72 @@ pub fn set_uclamp(group: &str, maxpct: i32) {
     let path = format!("{}/{}/cpu.uclamp.max", st().p.cpuctl, group);
     if !writable(&path) {
         st().uclamp_ok = false;
-        logv(&format!("uclamp: {} 不可写，停用", path));
+        uclamp_restore();
+        logv(&format!("uclamp: {} 不可写，已回滚并停用", path));
         return;
     }
-    let val = maxpct as i64 * 1024 / 100;
-    if !wrl(&path, val) {
-        st().uclamp_ok = false;
-        logv("uclamp: 写入失败，停用");
-        return;
-    }
-    if let Some(back) = rdline(&path) {
-        if !back.is_empty() {
-            let mut r: f64 = back.parse().unwrap_or(0.0);
-            if r > 200.0 {
-                r = r / 1024.0 * 100.0; // 读回 307 → 30%
-            }
-            if maxpct >= 5 && r < 2.0 {
-                st().uclamp_ok = false;
-                logv(&format!(
-                    "uclamp: 读回 '{}' 与写入 {} 不符，格式不兼容，停用",
-                    back, val
-                ));
-                return;
-            }
+    let original = match uclamp_save_once(&path) {
+        Some(value) => value,
+        None => {
+            st().uclamp_ok = false;
+            uclamp_restore();
+            logv(&format!("uclamp: {} 无法读取原值，已回滚并停用", path));
+            return;
         }
+    };
+    let trimmed = original.trim();
+    let parsed = trimmed.parse::<f64>().ok();
+    // 主线与 Android 接口用百分比 (max / 100.00 / 30.00)；部分旧内核暴露
+    // 0..1024 原始值。只有读回明确落在 (100, 1024] 才使用 raw 格式。
+    let percent_format = trimmed.eq_ignore_ascii_case("max")
+        || trimmed.contains('.')
+        || parsed.map(|v| v <= 100.0).unwrap_or(false);
+    let raw_format = parsed.map(|v| v > 100.0 && v <= 1024.0).unwrap_or(false);
+    let (write_value, expected, scale) = if percent_format {
+        (format!("{:.2}", maxpct.clamp(0, 100) as f64), maxpct as f64, 100.0)
+    } else if raw_format {
+        (
+            (maxpct.clamp(0, 100) as i64 * 1024 / 100).to_string(),
+            maxpct.clamp(0, 100) as f64 * 1024.0 / 100.0,
+            1024.0,
+        )
+    } else {
+        st().uclamp_ok = false;
+        uclamp_restore();
+        logv(&format!("uclamp: 原值 '{}' 格式未知，已回滚并停用", trimmed));
+        return;
+    };
+
+    if !wrp(&path, &write_value) {
+        st().uclamp_ok = false;
+        uclamp_restore();
+        logv("uclamp: 写入失败，已还原快照并停用");
+        return;
     }
     st().uclamp_touched = true;
+    let observed = rdline(&path).and_then(|v| v.trim().parse::<f64>().ok());
+    let tolerance = if scale == 100.0 { 0.05 } else { 1.0 };
+    if observed
+        .map(|v| (v - expected).abs() <= tolerance && v <= scale + tolerance)
+        != Some(true)
+    {
+        st().uclamp_ok = false;
+        uclamp_restore();
+        logv(&format!(
+            "uclamp: 读回 {:?} 与写入 {} 不符，已还原快照并停用",
+            rdline(&path), write_value
+        ));
+        return;
+    }
 }
 
 pub fn uclamp_restore() {
-    if !st().uclamp_touched {
-        return;
+    let saves = unsafe { UCLAMP_SAVE.as_ref().cloned().unwrap_or_default() };
+    for saved in saves.iter() {
+        wrp(&saved.node, &saved.val);
     }
-    for g in ["top-app", "foreground", "background"] {
-        let path = format!("{}/{}/cpu.uclamp.max", st().p.cpuctl, g);
-        wrp(&path, "max");
+    unsafe {
+        UCLAMP_SAVE = None;
     }
     st().uclamp_touched = false;
 }
@@ -1332,6 +1438,7 @@ pub fn find_game_pid(pkg: &str) -> i64 {
 
 // ---------------------------------------------------------------- apply ----
 pub fn apply_profile(name: &str) {
+    let previous_profile = st().prof.clone();
     let (mut pp, mut pr) = profile_pct(name);
     if name == "custom" && st().cur_app >= 0 {
         let a = &st().apps[st().cur_app as usize];
@@ -1339,22 +1446,28 @@ pub fn apply_profile(name: &str) {
         pr = a.prime;
     }
     let (ip, ipr) = (st().idx_perf, st().idx_prime);
-    st().cap_perf = if pp < 100 && ip >= 0 {
+    st().cap_perf = if pp < 100 {
         set_cap(ip, pp)
     } else {
-        policy_cap_now(ip)
+        release_cap(ip)
     };
-    st().cap_prime = if pr < 100 && ipr >= 0 {
+    st().cap_prime = if pr < 100 {
         set_cap(ipr, pr)
     } else {
-        policy_cap_now(ipr)
+        release_cap(ipr)
     };
 
-    let (bg, fg, top) = profile_uclamp(name);
-    set_uclamp("background", bg);
-    set_uclamp("foreground", fg);
-    set_uclamp("top-app", top);
-    set_uclamp("system-background", bg + 10);
+    if name == "game" && st().c.game_mode == "official" {
+        // 官方游戏模式不改游戏调度参数；释放此前 profile 留下的 uclamp 与 boost 禁用。
+        uclamp_restore();
+        boost_restore();
+    } else {
+        let (bg, fg, top) = profile_uclamp(name);
+        set_uclamp("background", bg);
+        set_uclamp("foreground", fg);
+        set_uclamp("top-app", top);
+        set_uclamp("system-background", bg + 10);
+    }
 
     if name == "custom" && st().cur_app >= 0 && st().apps[st().cur_app as usize].floor > 0 && ip >= 0
     {
@@ -1385,6 +1498,13 @@ pub fn apply_profile(name: &str) {
             }
         }
     } else {
+        if previous_profile == "game"
+            && st().boost_save.is_empty()
+            && st().c.kill_boost != 0
+        {
+            // 退出 official 后按开关恢复输入加速禁用策略。
+            boost_off();
+        }
         hmbird_restore();
         restore_game_extras();
     }
@@ -1407,18 +1527,14 @@ pub fn restore_all() {
     let (n, ge) = (st().pol.len(), st().game_extras);
     logv(&format!("restore_all: npol={} extras={}", n, ge));
     for i in 0..st().pol.len() {
-        let v = if st().base_ok && st().base_max[i] > 0 {
-            st().base_max[i]
-        } else {
-            st().pol[i].max
-        };
-        let f = format!("{}/scaling_max_freq", st().pol[i].path);
-        wrl(&f, v);
+        let v = release_cap(i as isize);
+        if i as isize == st().idx_perf {
+            st().cap_perf = v;
+        }
+        if i as isize == st().idx_prime {
+            st().cap_prime = v;
+        }
     }
-    set_uclamp("background", 100);
-    set_uclamp("foreground", 100);
-    set_uclamp("top-app", 100);
-    set_uclamp("system-background", 100);
     hmbird_restore();
     restore_game_extras();
     boost_restore();

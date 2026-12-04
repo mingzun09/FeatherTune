@@ -682,6 +682,36 @@ pub fn run_cmd(line: &str) -> String {
     labels_load();
 
     match cmd {
+        "restore" => {
+            if !cfg_set("enable", "0") {
+                return "err=write\n".to_string();
+            }
+            st().applied.clear();
+            crate::cpu::restore_all();
+            let up = fs::read_to_string(&st().p.state)
+                .ok()
+                .and_then(|text| {
+                    text.lines()
+                        .find_map(|line| line.strip_prefix("uptime="))
+                        .map(|v| atoi_safe(v, 0) as i64)
+                })
+                .unwrap_or(0);
+            let batt = battery_cap();
+            state_write(
+                "off",
+                "",
+                false,
+                if batt > 0 { batt } else { 100 },
+                battery_temp(),
+                screen_on(),
+                up,
+            );
+            return "ok=restored\n".to_string();
+        }
+        "stop" => {
+            crate::request_stop();
+            return "ok=stopping\n".to_string();
+        }
         "status" => return cmd_status(),
         "doctor" => return cmd_doctor(),
         "apply" => return apply_now(),

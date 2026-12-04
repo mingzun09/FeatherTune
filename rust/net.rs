@@ -6,11 +6,12 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 use std::os::unix::net::{UnixListener, UnixStream};
 
 use crate::cmd::{icon_get, run_cmd};
-use crate::cpu::restore_all;
 use crate::state::st;
 use crate::util::*;
 
@@ -24,6 +25,8 @@ pub struct PollFd {
 
 extern "C" {
     fn poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32;
+    fn umask(mask: u32) -> u32;
+    fn geteuid() -> u32;
 }
 
 pub const POLLIN: i16 = 1;
@@ -31,12 +34,21 @@ pub const POLLIN: i16 = 1;
 pub fn sock_listen() -> Option<UnixListener> {
     let p = st().p.sock.clone();
     let _ = fs::remove_file(&p);
-    let l = UnixListener::bind(&p).ok()?;
-    let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o666));
+    // Bind under a private umask as well: chmod alone leaves a connect race.
+    let old_mask = unsafe { umask(0o077) };
+    let result = UnixListener::bind(&p);
+    unsafe { umask(old_mask) };
+    let l = result.ok()?;
+    if fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).is_err() {
+        let _ = fs::remove_file(&p);
+        return None;
+    }
     Some(l)
 }
 
 pub fn http_listen() -> Option<TcpListener> {
+    // Initialize before exposing HTTP; failure keeps authenticated routes closed.
+    let _ = web_token();
     let port = st().http_port;
     match TcpListener::bind(("127.0.0.1", port as u16)) {
         Ok(l) => Some(l),
@@ -90,6 +102,11 @@ pub fn wait_readable(unix: Option<i32>, http: Option<i32>, timeout_ms: i32) -> (
 // ------------------------------------------------------------ unix 协议 ----
 pub fn sock_handle(s: UnixStream) {
     let mut s = s;
+    if s.set_read_timeout(Some(IO_TIMEOUT)).is_err()
+        || s.set_write_timeout(Some(IO_TIMEOUT)).is_err()
+    {
+        return;
+    }
     let mut req = [0u8; 256];
     let n = match s.read(&mut req) {
         Ok(n) if n > 0 => n,
@@ -108,15 +125,129 @@ pub fn sock_handle(s: UnixStream) {
 }
 
 // ------------------------------------------------------------------ http ----
-fn http_reply(s: &mut TcpStream, body: &str, ctype: &str) {
+const IO_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_HTTP_HEADER: usize = 8192;
+static WEB_TOKEN: OnceLock<Option<String>> = OnceLock::new();
+
+fn load_web_token() -> std::io::Result<String> {
+    let path = format!("{}/webui.token", st().p.data);
+    // Linux/Android O_NOFOLLOW and O_NONBLOCK: reject symlinks and never block on a FIFO.
+    let flags = 0x20000 | 0x800;
+    let mut file = match fs::OpenOptions::new().read(true).write(true)
+        .create_new(true).mode(0o600).custom_flags(flags).open(&path)
+    {
+        Ok(mut file) => {
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            let mut random = [0u8; 32];
+            fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
+            let token: String = random.iter().map(|b| format!("{:02x}", b)).collect();
+            file.write_all(format!("{}\n", token).as_bytes())?;
+            file.sync_all()?;
+            return Ok(token);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            fs::OpenOptions::new().read(true).custom_flags(flags).open(&path)?
+        }
+        Err(e) => return Err(e),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() > 128 || metadata.nlink() != 1
+        || metadata.uid() != unsafe { geteuid() }
+    {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "unsafe token file"));
+    }
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    let token = text.trim();
+    if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid token"));
+    }
+    Ok(token.to_string())
+}
+
+fn web_token() -> Option<&'static str> {
+    WEB_TOKEN.get_or_init(|| match load_web_token() {
+        Ok(token) => Some(token),
+        Err(_) => {
+            logmsg("http: webui.token 不可用，已禁止所有需要认证的接口");
+            None
+        }
+    }).as_deref()
+}
+
+fn token_matches(provided: &str) -> bool {
+    match web_token() {
+        Some(expected) if provided.len() == expected.len() => {
+            expected.bytes().zip(provided.bytes()).fold(0u8, |d, (a, b)| d | (a ^ b)) == 0
+        }
+        _ => false,
+    }
+}
+
+fn loopback_host(host: &str) -> bool {
+    let hostname = if let Some(tail) = host.strip_prefix('[') {
+        let end = match tail.find(']') { Some(n) => n, None => return false };
+        let suffix = &tail[end + 1..];
+        if !suffix.is_empty() && !valid_port(suffix.strip_prefix(':').unwrap_or("")) {
+            return false;
+        }
+        &tail[..end]
+    } else {
+        let mut parts = host.split(':');
+        let name = parts.next().unwrap_or("");
+        if let Some(port) = parts.next() {
+            if !valid_port(port) || parts.next().is_some() { return false; }
+        }
+        name
+    };
+    hostname.eq_ignore_ascii_case("localhost")
+        || hostname.parse::<std::net::IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false)
+}
+
+fn valid_port(port: &str) -> bool {
+    !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u16>().map(|n| n != 0).unwrap_or(false)
+}
+
+fn allowed_origin(origin: &str) -> bool {
+    if origin == "null" || origin == "https://mui.kernelsu.org" { return true; }
+    origin.strip_prefix("http://").or_else(|| origin.strip_prefix("https://"))
+        .map(|host| loopback_host(host)).unwrap_or(false)
+}
+
+struct HttpConnection {
+    stream: TcpStream,
+    cors: String,
+    write_deadline: Option<Instant>,
+}
+
+impl Write for HttpConnection {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let deadline = *self.write_deadline.get_or_insert_with(|| Instant::now() + IO_TIMEOUT);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "response timeout"));
+        }
+        self.stream.set_write_timeout(Some(remaining))?;
+        self.stream.write(bytes)
+    }
+    fn flush(&mut self) -> std::io::Result<()> { self.stream.flush() }
+}
+
+fn http_status(s: &mut HttpConnection, status: &str, body: &str, ctype: &str) {
     let hdr = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\n\
-         Access-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-        ctype,
-        body.len()
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n\
+         {}Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\
+         Referrer-Policy: no-referrer\r\nConnection: close\r\n\r\n",
+        status, ctype, body.len(), s.cors
     );
     let _ = s.write_all(hdr.as_bytes());
     let _ = s.write_all(body.as_bytes());
+}
+
+fn http_reply(s: &mut HttpConnection, body: &str, ctype: &str) {
+    http_status(s, "200 OK", body, ctype);
 }
 
 /// 图标缓存文件没有扩展名（PNG / WebP / JPEG 都可能有），按魔数决定 Content-Type。
@@ -135,7 +266,7 @@ fn img_ctype(b: &[u8]) -> &'static str {
     }
 }
 
-fn http_serve_abs(s: &mut TcpStream, path: &str, ctype: &str) {
+fn http_serve_abs(s: &mut HttpConnection, path: &str, ctype: &str) {
     match fs::read(path) {
         Ok(b) if !b.is_empty() && b.len() <= 4 * 1024 * 1024 => {
             let ct = if ctype == "image/auto" {
@@ -145,9 +276,9 @@ fn http_serve_abs(s: &mut TcpStream, path: &str, ctype: &str) {
             };
             let hdr = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\n\
-                 Access-Control-Allow-Origin: *\r\nCache-Control: max-age=3600\r\nConnection: close\r\n\r\n",
+                 {}Cache-Control: max-age=3600\r\nConnection: close\r\n\r\n",
                 ct,
-                b.len()
+                b.len(), s.cors
             );
             let _ = s.write_all(hdr.as_bytes());
             let _ = s.write_all(&b);
@@ -156,7 +287,7 @@ fn http_serve_abs(s: &mut TcpStream, path: &str, ctype: &str) {
     }
 }
 
-fn http_serve_file(s: &mut TcpStream, name: &str) {
+fn http_serve_file(s: &mut HttpConnection, name: &str) {
     if name.contains("..") || name.contains('\\') {
         http_reply(s, "err=bad_path\n", "text/plain; charset=utf-8");
         return;
@@ -182,9 +313,9 @@ fn http_serve_file(s: &mut TcpStream, name: &str) {
     };
     let hdr = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\n\
-         Access-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+         {}Cache-Control: no-store\r\nConnection: close\r\n\r\n",
         ctype,
-        b.len()
+        b.len(), s.cors
     );
     let _ = s.write_all(hdr.as_bytes());
     let _ = s.write_all(&b);
@@ -222,24 +353,86 @@ fn query_get(query: &str, key: &str) -> Option<String> {
     None
 }
 
-pub fn http_handle(mut s: std::net::TcpStream) {
-    let mut req = [0u8; 1024];
-    let n = match s.read(&mut req) {
-        Ok(n) if n > 0 => n,
-        _ => return,
+pub fn http_handle(stream: std::net::TcpStream) {
+    let mut s = HttpConnection { stream, cors: String::new(), write_deadline: None };
+    if s.stream.set_write_timeout(Some(IO_TIMEOUT)).is_err() { return; }
+    let deadline = Instant::now() + IO_TIMEOUT;
+    let mut request = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() { http_status(&mut s, "408 Request Timeout", "err=request_timeout\n", "text/plain"); return; }
+        if s.stream.set_read_timeout(Some(remaining)).is_err() { return; }
+        let mut chunk = [0u8; 1024];
+        match s.stream.read(&mut chunk) {
+            Ok(0) => return,
+            Ok(n) => request.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => { http_status(&mut s, "408 Request Timeout", "err=request_timeout\n", "text/plain"); return; }
+        }
+        if request.len() > MAX_HTTP_HEADER { http_status(&mut s, "431 Request Header Fields Too Large", "err=header_too_large\n", "text/plain"); return; }
+        if request.windows(4).any(|w| w == b"\r\n\r\n") { break; }
+    }
+    let text = match std::str::from_utf8(&request) {
+        Ok(text) => text,
+        Err(_) => { http_status(&mut s, "400 Bad Request", "err=bad_request\n", "text/plain"); return; }
     };
-    let text = String::from_utf8_lossy(&req[..n]).to_string();
-    let first = text.lines().next().unwrap_or("");
-    let mut it = first.split_whitespace();
-    let _method = it.next().unwrap_or("");
-    let rawpath = match it.next() {
-        Some(p) => p.to_string(),
-        None => return,
-    };
+    let (header, body) = text.split_once("\r\n\r\n").unwrap_or(("", ""));
+    let mut lines = header.split("\r\n");
+    let parts: Vec<&str> = lines.next().unwrap_or("").split_whitespace().collect();
+    if parts.len() != 3 || parts[2] != "HTTP/1.1" || !parts[1].starts_with('/') || !body.is_empty() {
+        http_status(&mut s, "400 Bad Request", "err=bad_request\n", "text/plain"); return;
+    }
+    let (method, rawpath) = (parts[0], parts[1]);
+    let mut host = None;
+    let mut origin = None;
+    let mut token = None;
+    let mut requested_method = None;
+    let mut requested_headers = None;
+    for line in lines {
+        let (name, value) = match line.split_once(':') {
+            Some((n, v)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && !v.bytes().any(|b| (b < 32 && b != b'\t') || b == 127) => (n, v.trim()),
+            _ => { http_status(&mut s, "400 Bad Request", "err=bad_header\n", "text/plain"); return; }
+        };
+        let slot = match name.to_ascii_lowercase().as_str() {
+            "host" => Some(&mut host), "origin" => Some(&mut origin), "x-feather-token" => Some(&mut token),
+            "access-control-request-method" => Some(&mut requested_method),
+            "access-control-request-headers" => Some(&mut requested_headers),
+            "content-length" if value != "0" => { http_status(&mut s, "400 Bad Request", "err=body_not_supported\n", "text/plain"); return; }
+            "transfer-encoding" => { http_status(&mut s, "400 Bad Request", "err=body_not_supported\n", "text/plain"); return; }
+            _ => None,
+        };
+        if let Some(slot) = slot { if slot.replace(value).is_some() {
+            http_status(&mut s, "400 Bad Request", "err=duplicate_header\n", "text/plain"); return;
+        }}
+    }
+    if !host.map(loopback_host).unwrap_or(false) {
+        http_status(&mut s, "403 Forbidden", "err=bad_host\n", "text/plain"); return;
+    }
+    if let Some(origin) = origin {
+        if !allowed_origin(origin) { http_status(&mut s, "403 Forbidden", "err=bad_origin\n", "text/plain"); return; }
+        s.cors = format!("Access-Control-Allow-Origin: {}\r\nVary: Origin\r\n", origin);
+    }
+    if method == "OPTIONS" {
+        if !matches!(requested_method, Some("GET") | Some("POST"))
+            || requested_headers.map(|h| h.split(',').any(|x| !matches!(x.trim().to_ascii_lowercase().as_str(), "x-feather-token" | "content-type"))).unwrap_or(false)
+        { http_status(&mut s, "403 Forbidden", "err=bad_preflight\n", "text/plain"); return; }
+        s.cors.push_str("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: X-Feather-Token, Content-Type\r\nAccess-Control-Allow-Private-Network: true\r\n");
+        http_status(&mut s, "204 No Content", "", "text/plain"); return;
+    }
+    if method != "GET" && method != "POST" {
+        http_status(&mut s, "405 Method Not Allowed", "err=method_not_allowed\n", "text/plain"); return;
+    }
     let (path, query) = match rawpath.find('?') {
         Some(i) => (rawpath[..i].to_string(), rawpath[i + 1..].to_string()),
-        None => (rawpath.clone(), String::new()),
+        None => (rawpath.to_string(), String::new()),
     };
+    // Cache-producing endpoints and future routes fail closed by default.
+    let readonly = matches!(path.as_str(), "/" | "/index.html" | "/style.css" | "/app.js"
+        | "/favicon.ico" | "/status" | "/version" | "/games" | "/rules" | "/log");
+    if !readonly && !token.map(token_matches).unwrap_or(false) {
+        http_status(&mut s, "403 Forbidden", "err=unauthorized\n", "text/plain; charset=utf-8"); return;
+    }
 
     match path.as_str() {
         "/" | "/index.html" => return http_serve_file(&mut s, "index.html"),
@@ -332,10 +525,7 @@ pub fn http_handle(mut s: std::net::TcpStream) {
                 None => "err=missing_mode".into(),
             };
         }
-        "/restore" => {
-            restore_all();
-            cmd = "ok=restored".into();
-        }
+        "/restore" => cmd = "restore".into(),
         _ => {
             http_reply(&mut s, "err=not_found\n", "text/plain; charset=utf-8");
             return;

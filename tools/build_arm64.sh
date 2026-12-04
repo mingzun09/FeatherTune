@@ -4,19 +4,19 @@
 #    bash tools/build_arm64.sh
 #  依赖：rustup + target aarch64-unknown-linux-gnu + gcc-aarch64-linux-gnu
 # ============================================================================
-set -e
+set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"
 
-OUT=${OUT:-/root/ft.new}
-rustc --edition 2021 \
-      -C opt-level=3 -C panic=abort -C codegen-units=1 \
-      -C target-feature=+crt-static -C strip=symbols \
-      --target aarch64-unknown-linux-gnu \
-      -C linker=aarch64-linux-gnu-gcc \
-      rust/main.rs -o "$OUT"
-
-cp -f "$OUT" module/bin/feather
+cargo build --locked --release --target aarch64-unknown-linux-gnu
+BIN=target/aarch64-unknown-linux-gnu/release/feather
+# Fail before touching the packaged binary if the target or linkage is wrong.
+readelf -h "$BIN" | grep -q 'Machine:.*AArch64'
+if readelf -l "$BIN" | grep -q INTERP; then
+  echo 'error: dynamically linked executable is not supported' >&2
+  exit 1
+fi
+cp -f "$BIN" module/bin/feather
 chmod 0755 module/bin/feather
-sync
-echo "built $(stat -c %s module/bin/feather) bytes  $(md5sum module/bin/feather | cut -d' ' -f1)"
+python3 tools/build_info.py
+echo "built $(stat -c %s module/bin/feather) bytes"

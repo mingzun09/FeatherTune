@@ -8,8 +8,9 @@
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 PROJ="$(dirname "$HERE")"
-FAKE="$HERE/fake"
-DATA="$HERE/data"
+TESTROOT=$(mktemp -d /tmp/feather-e2e.XXXXXX)
+FAKE="$TESTROOT/fake"
+DATA="$TESTROOT/data"
 BIN="${FEATHER_TEST_BIN:-$HERE/feather_x86}"
 PASS=0; FAIL=0
 
@@ -46,6 +47,8 @@ sh "$HERE/mkfake.sh" "$FAKE" >/dev/null || exit 1
 rm -rf "$DATA"; mkdir -p "$DATA"
 cp "$PROJ/module/etc/config.ini" "$PROJ/module/etc/games.conf" "$PROJ/module/etc/rules.conf" "$DATA/"
 sed -i 's/^log_level=.*/log_level=2/' "$DATA/config.ini"
+# Legacy charging mechanisms are tested only against this fake tree, explicitly opt in.
+sed -i 's/^charge_ctrl=.*/charge_ctrl=1/;s/^accel_ctrl=.*/accel_ctrl=1/' "$DATA/config.ini"
 # 测试主体跑 aggressive（覆盖地板/绑核/uclamp 这些机制），official 另起一节验证
 grep -q '^game_mode=' "$DATA/config.ini" && sed -i 's/^game_mode=.*/game_mode=aggressive/' "$DATA/config.ini" || echo 'game_mode=aggressive' >> "$DATA/config.ini"
 echo "com.test.game" >> "$DATA/games.conf"
@@ -59,7 +62,7 @@ export FEATHER_HMBIRD_SYS="$FAKE/proc/sys/hmbird_II"
 export FEATHER_WR_TRACE="$DATA/wr.trace"
 
 # 假 dumpsys：验证“焦点窗口优先”这条路径（真机上 dumpsys 是唯一准确的来源）
-FAKEBIN="$HERE/fakebin"; rm -rf "$FAKEBIN"; mkdir -p "$FAKEBIN"
+FAKEBIN="$TESTROOT/fakebin"; rm -rf "$FAKEBIN"; mkdir -p "$FAKEBIN"
 cat > "$FAKEBIN/dumpsys" <<'EOS'
 #!/bin/sh
 case "$*" in
@@ -88,6 +91,9 @@ chmod +x "$FAKEBIN/pm"
 export FAKE_WIN_FG="$DATA/window_fg"
 export PATH="$FAKEBIN:$PATH"
 export FEATHER_HTTP_PORT=17891          # 与线上 7891 隔离，避免抢端口
+# Use the private capability for all legacy HTTP cases. Dedicated bridge tests
+# separately assert that unauthenticated mutations are rejected.
+curl() { command curl -H "Origin: http://127.0.0.1:17891" -H "X-Feather-Token: $(cat "$DATA/webui.token" 2>/dev/null)" "$@"; }
 
 echo "== 1. 拓扑 / 限频纯函数 =="
 out=$("$BIN" status 2>&1)
@@ -121,14 +127,14 @@ check "boost 诊断列出 touch_boost"  'echo "$BOUT" | grep -q "oplus-touch-boo
 check "守护进程已把自己钉到性能簇"  'grep -q "自身亲和性钉到 0x3f" "$DATA/feather.log"' "$(grep '自身亲和性' "$DATA/feather.log" 2>/dev/null | tail -1)"
 out=$("$BIN" doctor 2>&1)
 check "doctor 报 WALT 与 governor"  'echo "$out" | grep -q "^walt=yes" && echo "$out" | grep -q "^governor: policy0="' "$(echo "$out" | grep -E '^(walt|governor)')"
-# 注意：测试树挂在 /mnt/d（drvfs 不支持 AF_UNIX socket），守护进程的 socket 绑不上，
-# CLI 一律本地计算；boost 的运行时计数只能从 daemon 写的 state 文件里读。
+# Linux临时目录支持真正的AF_UNIX。禁止用本地计算退化路径冒充socket测试。
+check "真实控制socket存在且0600" '[ -S "$DATA/control.sock" ] && [ "$(stat -c %a "$DATA/control.sock")" = "600" ]' "root=$TESTROOT"
 check "state 回填 boost_probed/boost_mode" 'grep -qx "boost_probed=4" "$DATA/state" && grep -qx "boost_mode=1" "$DATA/state"' "$(grep -E '^boost_(probed|mode)=' "$DATA/state" 2>/dev/null | tr '\n' ' ')"
 MOUT=$("$BIN" masks 2>&1)
 check "masks 按实际拓扑换算" 'echo "$MOUT" | grep -q "perf=0x3f prime=0xc0 prime1=0x80 prime2=0x40"' "$(echo "$MOUT" | grep targets:)"
 check "masks 报 policy 与角色" 'echo "$MOUT" | grep -q "pol policy0 cpus=0,1,2,3,4,5.*role=perf" && echo "$MOUT" | grep -q "pol policy6 cpus=6,7.*role=prime"' "$(echo "$MOUT" | grep '^pol ' | tr '\n' ' ')"
 # 自造一个 4+4 拓扑（policy 名与核数都和一加15不同）验证掩码是真算出来的
-T3="$HERE/topo44"; rm -rf "$T3"
+T3="$TESTROOT/topo44"; rm -rf "$T3"
 mk_pol() { # 名字 最高频 cpus
   d="$T3/sys/devices/system/cpu/cpufreq/$1"; mkdir -p "$d"
   echo "$2" > "$d/cpuinfo_max_freq"
@@ -138,7 +144,7 @@ mk_pol() { # 名字 最高频 cpus
 }
 mk_pol policy0 3200000 "0 1 2 3"
 mk_pol policy4 4608000 "4 5 6 7"
-D3="$HERE/data44"; rm -rf "$D3"; mkdir -p "$D3"
+D3="$TESTROOT/data44"; rm -rf "$D3"; mkdir -p "$D3"
 M3=$(FEATHER_DATA="$D3" FEATHER_CPU_ROOT="$T3/sys/devices/system/cpu" \
      FEATHER_SYS_ROOT="$T3/sys" FEATHER_PROC_ROOT="$T3/proc" \
      FEATHER_CGROUP_ROOT="$T3/sys/fs/cgroup" FEATHER_HMBIRD_SYS="$T3/proc/sys/hmbird_II" \
@@ -183,7 +189,7 @@ echo "== 4. HTTP 桥（WebUI 兜底通道）=="
 code=$(curl -s -o /tmp/h1 -w '%{http_code}' http://127.0.0.1:17891/status)
 check "GET /status 200"           '[ "$code" = "200" ]' "code=$code"
 check "返回 key=value"            'grep -q "^profile=" /tmp/h1' "$(head -2 /tmp/h1)"
-check "CORS 头存在"               'curl -s -D- -o /dev/null http://127.0.0.1:17891/status | grep -qi "access-control-allow-origin: \*"' ""
+check "CORS 头存在"               'curl -s -D- -o /dev/null http://127.0.0.1:17891/status | grep -qi "access-control-allow-origin: http://127.0.0.1:17891"' ""
 code=$(curl -s -o /tmp/h2 -w '%{http_code}' "http://127.0.0.1:17891/mode?m=game")
 check "GET /mode?m=game 生效"     '[ "$code" = "200" ] && grep -q "applied=game" /tmp/h2' "$(cat /tmp/h2 2>/dev/null)"
 code=$(curl -s -o /tmp/h3 -w '%{http_code}' "http://127.0.0.1:17891/games/add?p=com.http.test")
@@ -430,8 +436,8 @@ printf '120\n' > "$FAKE/sys/class/backlight/panel0-backlight/brightness"
 echo "== 7. 停止与还原 =="
 echo "  [debug] runner=$("$BIN" status 2>/dev/null | sed -n 's/^runner=//p') pidfile=$(cat "$DATA/featherd-daemon.pid" 2>/dev/null)"
 "$BIN" stop >/dev/null 2>&1
+wait "$DPID" 2>/dev/null || true
 sleep 1
-kill $DPID 2>/dev/null
 PF=$(cat "$FAKE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq")
 check "退出后恢复满频"            '[ "$PF" = "3628800" ]' "cap_perf=$PF"
 check "退出后伪装的温度已还原"    '[ "$(cat "$FAKE/sys/module/oplus_chg_v2/parameters/oplus_dbg_tbat")" = "0" ]' "tbat=$(cat "$FAKE/sys/module/oplus_chg_v2/parameters/oplus_dbg_tbat")"
@@ -441,4 +447,9 @@ echo
 echo "--------------------------------------------"
 printf "结果: \033[32m%d passed\033[0m, \033[31m%d failed\033[0m\n" "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ] || { echo "---- apply 轨迹 ----"; grep -E "apply:|extras|restore|daemon" "$DATA/feather.log" | tail -20; echo "---- log ----"; tail -12 "$DATA/feather.log"; }
-[ "$FAIL" -eq 0 ]
+if [ "$FAIL" -eq 0 ]; then
+  case "$TESTROOT" in /tmp/feather-e2e.*) rm -rf "$TESTROOT" ;; esac
+  exit 0
+fi
+echo "Failed test data preserved: $TESTROOT"
+exit 1

@@ -2,7 +2,7 @@
 <html lang="zh-CN" data-theme="auto">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,maximum-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
 <title>羽量调校</title>
 <link rel="stylesheet" href="style.css">
@@ -33,7 +33,7 @@
     <p class="hint" id="blockerMsg">—</p>
     <ul class="blocker-list">
       <li>KernelSU Next / SukiSU / MMRL：设置 → 超级用户 → 允许 WebUI 调用 shell（高级 API）</li>
-      <li>BakaSU 等禁用了 exec 的版本：直接用浏览器打开 <code>http://127.0.0.1:7891/</code></li>
+      <li>禁用 exec 的管理器：点模块“操作”打开授权浏览器界面；直接访问本机端口只可查看</li>
       <li>确认模块已安装并重启过；或执行 <code>su -c 'sh /data/adb/modules/feather_tune/bin/ctl.sh status'</code></li>
     </ul>
     <button class="text-btn" id="btnRetry">重新连接</button>
@@ -45,9 +45,9 @@
       <div class="hero-top">
         <div>
           <span class="hero-label">当前场景</span>
-          <div class="hero-name" id="profileName">日常</div>
+          <div class="hero-name" id="profileName">读取中</div>
         </div>
-        <span class="pill" id="runPill"><i class="dot"></i><span>运行中</span></span>
+        <span class="pill off" id="runPill"><i class="dot"></i><span>未连接</span></span>
       </div>
       <div class="hero-stats">
         <div class="hs"><b id="capPerf">—</b><span>性能簇上限</span></div>
@@ -82,7 +82,7 @@
         <label class="switch"><input type="checkbox" data-key="screen_off_saver"><i></i></label>
       </div>
       <div class="row">
-        <div class="row-main"><span class="row-title">线程归位</span><span class="row-sub">渲染线程留大核，音频下沉</span></div>
+        <div class="row-main"><span class="row-title">线程归位</span><span class="row-sub">仅实验游戏档按规则处理，官方档不绑核</span></div>
         <label class="switch"><input type="checkbox" data-key="thread_opt"><i></i></label>
       </div>
     </div>
@@ -90,11 +90,11 @@
     <div class="section-title">充电</div>
     <div class="group card">
       <div class="row">
-        <div class="row-main"><span class="row-title">充电加速</span><span class="row-sub">按 DT 温度分桶曲线伪装机身温度（常温已是最快段，主要对发烫场景有效）</span></div>
+        <div class="row-main"><span class="row-title">充电加速</span><span class="row-sub">旧版实验功能，默认关闭；会改变厂商收到的温度信息</span></div>
         <label class="switch"><input type="checkbox" data-key="accel_ctrl"><i></i></label>
       </div>
       <div class="row">
-        <div class="row-main"><span class="row-title">充电控制</span><span class="row-sub">67% 前满功率，之后按温度降流；本机走 battery/current_now，仅息屏生效</span></div>
+        <div class="row-main"><span class="row-title">充电控制</span><span class="row-sub">可选限流实验，默认关闭；节点与生效条件依固件而定</span></div>
         <label class="switch"><input type="checkbox" data-key="charge_ctrl"><i></i></label>
       </div>
       <div class="row">
@@ -114,7 +114,7 @@
         <span class="val" id="stRunner">—</span>
       </div>
       <div class="row">
-        <div class="row-main"><span class="row-title">风驰协同</span><span class="row-sub">游戏时改写 hmbird 系数</span></div>
+        <div class="row-main"><span class="row-title">风驰协同</span><span class="row-sub">默认保留厂商策略，实验参数需真机对照</span></div>
         <span class="val" id="stHm">—</span>
       </div>
       <div class="row">

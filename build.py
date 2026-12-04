@@ -9,7 +9,8 @@ v1.4.1 起这里不只负责压缩，还负责挡住两类「刷机失败」：
      里的 Unix mode 会被 Info-ZIP 忽略，解压出来 bin/feather 是 0644、不可执行。
      现在显式写 create_system=3，权限位才生效。
 """
-import os, stat, sys, zipfile, time
+import os, stat, sys, zipfile, time, struct, hashlib
+from tools.build_info import verify as verify_build
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "module")
 OUT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dist")
@@ -72,6 +73,15 @@ def load(arc: str, path: str):
 
 
 def validate(arc: str, data: bytes):
+    if arc == "bin/feather":
+        if len(data) < 64 or data[:6] != b"\x7fELF\x02\x01" or struct.unpack_from("<H", data, 18)[0] != 183:
+            raise SystemExit("! bin/feather must be a little-endian ELF64 AArch64 executable")
+        phoff = struct.unpack_from("<Q", data, 32)[0]
+        phsize, phcount = struct.unpack_from("<HH", data, 54)
+        if phsize < 4 or phoff + phsize * phcount > len(data):
+            raise SystemExit("! invalid ELF program header table")
+        if any(struct.unpack_from("<I", data, phoff + i * phsize)[0] == 3 for i in range(phcount)):
+            raise SystemExit("! dynamic ELF interpreter is not supported")
     if arc == "module.prop":
         text = data.decode("utf-8", "replace")
         for k in ("id=", "version=", "versionCode="):
@@ -84,6 +94,10 @@ def validate(arc: str, data: bytes):
 
 
 def main():
+    try:
+        info = verify_build()
+    except (OSError, ValueError, KeyError) as exc:
+        raise SystemExit(f"! build verification failed: {exc}")
     v, c = version()
     os.makedirs(OUT_DIR, exist_ok=True)
     out = os.path.join(OUT_DIR, f"FeatherTune_{v}.zip")
@@ -91,6 +105,9 @@ def main():
         os.remove(out)
 
     files = collect()
+    required = {"module.prop", "customize.sh", "service.sh", "bin/feather", "etc/build-info.json", "webroot/index.html", "webroot/app.js", "webroot/style.css"}
+    if required - {a for a, _ in files}:
+        raise SystemExit(f"! missing package files: {required - {a for a, _ in files}}")
     now = time.localtime()[:6]
     fixed, total = [], 0
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
@@ -108,7 +125,12 @@ def main():
             total += len(data)
 
     size = os.path.getsize(out)
+    with open(out, "rb") as stream:
+        digest = hashlib.sha256(stream.read()).hexdigest()
+    with open(out + ".sha256", "w", encoding="ascii") as stream:
+        stream.write(f"{digest}  {os.path.basename(out)}\n")
     print(f"built {out}")
+    print(f"  sha256={digest} source={info['source_sha256']}")
     print(f"  version={v} versionCode={c}  files={len(files)}  "
           f"raw={total/1024:.0f} KiB  zip={size/1024:.1f} KiB")
     if fixed:
@@ -120,12 +142,29 @@ def main():
 
     # 自检：重新读回来确认真的是 LF + Unix 权限
     with zipfile.ZipFile(out) as z:
+        if z.testzip() is not None:
+            raise SystemExit("! corrupt ZIP member")
         bad = [i.filename for i in z.infolist()
                if is_text(i.filename) and b"\r" in z.read(i.filename)]
         if bad:
             raise SystemExit(f"! 自检失败，仍然含 CR: {bad}")
         modes = {i.filename: (i.external_attr >> 16) & 0o777 for i in z.infolist()}
     print(f"  self-check ok  bin/feather mode={oct(modes.get('bin/feather', 0))}")
+    # Include corresponding source and build instructions alongside the GPL binary.
+    from pathlib import Path
+    project = Path(ROOT).parent
+    source_out = Path(OUT_DIR) / f"FeatherTune_{v}_source.zip"
+    selected = [project / n for n in ("Cargo.toml", "Cargo.lock", "LICENSE", "README.md", "CHANGELOG.md", "build.py")]
+    selected.extend(project / n for n in ("tools/build_info.py", "tools/build_arm64.sh", "tools/validate_release.sh", "tests/run_tests_wsl.sh", "tests/mkfake.sh", "tests/test_policy_regressions.py", "tests/test_web_bridge.py", "tests/test_packaging.py"))
+    for directory in ("rust", "docs", ".cargo", "module"):
+        selected.extend(p for p in (project / directory).rglob("*") if p.is_file())
+    with zipfile.ZipFile(source_out, "w", zipfile.ZIP_DEFLATED) as z:
+        for path in sorted(set(selected)):
+            rel = path.relative_to(project).as_posix()
+            if rel == "module/bin/feather" or "__pycache__" in path.parts or rel.endswith(".pyc") or rel == "tools/push_via_api.py":
+                continue
+            z.write(path, rel)
+    print(f"  corresponding source: {source_out}")
     return 0
 
 
